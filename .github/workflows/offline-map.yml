@@ -1,0 +1,137 @@
+# Builds the map the Android app can download (the Immersive look, lower 48 states) and publishes it as a GitHub release:
+# terrain from the public AWS Terrain Tiles, forests/water/names from OpenStreetMap with Planetiler. See scripts/offline/.
+# Starts when the repository is made public, and only builds while it is (the app downloads without a login).
+# After that it runs only when scripts/offline/release.json changes: put a new version there to make a new map. No secrets.
+name: Offline map
+on:
+  public:
+  push:
+    branches: [main]
+    paths: [scripts/offline/release.json]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: offline-map
+  cancel-in-progress: false
+jobs:
+  plan:
+    if: ${{ !github.event.repository.private }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      regions: ${{ steps.plan.outputs.regions }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: pip install --quiet numpy pillow
+      - id: plan
+        run: |
+          version=$(jq -er '.version | select(test("^terrain-[0-9]+$"))' scripts/offline/release.json)
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "regions=$(python3 scripts/offline/dem.py regions)" >> "$GITHUB_OUTPUT"
+      - name: A draft release to collect the files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          V: ${{ steps.plan.outputs.version }}
+        run: |
+          state=$(gh release view "$V" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null || echo none)
+          if [ "$state" = false ]; then echo "$V is already published. Put a new version in release.json." >&2; exit 1; fi
+          if [ "$state" = none ]; then
+            gh release create "$V" -R "$GITHUB_REPOSITORY" --draft --latest=false --target "$GITHUB_SHA" --title "Offline map $V" \
+              --notes "Map files for the Android app's Immersive view (lower 48 states). The app downloads them itself. Terrain: Mapzen/AWS Terrain Tiles (USGS 3DEP, SRTM, GMTED, ETOPO1). Land, water and names: © OpenStreetMap contributors (ODbL), OpenMapTiles layout, built with Planetiler."
+          fi
+
+  terrain:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      max-parallel: 18
+      matrix:
+        region: ${{ fromJSON(needs.plan.outputs.regions) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: pip install --quiet numpy pillow
+      - run: mkdir out && python3 scripts/offline/dem.py region '${{ matrix.region }}' out
+      - run: gh release upload '${{ needs.plan.outputs.version }}' out/*.ept --clobber -R "$GITHUB_REPOSITORY"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  land:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps: # other people's programs run here, so this job can only read
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Room on the disk and the tools
+        run: |
+          sudo rm -rf /usr/local/lib/android /opt/ghc /usr/share/dotnet /opt/hostedtoolcache/CodeQL
+          sudo apt-get update -q && sudo apt-get install -yq osmium-tool
+          pip install --quiet pillow
+          df -h / /mnt
+      - name: OpenStreetMap, only what the look draws
+        run: |
+          curl -sSfL --retry 5 -o us.osm.pbf https://download.geofabrik.de/north-america/us-latest.osm.pbf
+          osmium tags-filter us.osm.pbf nwr/natural nwr/landuse nwr/leisure nwr/water nwr/waterway nwr/wetland nwr/landcover nwr/place \
+            r/network=US:I,US:I:*,US:US,US:US:* -o land.osm.pbf
+          rm us.osm.pbf && ls -lh land.osm.pbf
+      - name: Tiles
+        run: |
+          curl -sSfL --retry 5 -o planetiler.jar https://github.com/onthegomap/planetiler/releases/download/v0.12.0/planetiler.jar
+          java -Xmx11g -jar planetiler.jar --download --osm-path=land.osm.pbf --bounds=-125.5,24,-66,50 --maxzoom=13 \
+            --only-layers=landcover,landuse,water,waterway,water_name,place,mountain_peak,transportation --languages=en \
+            --nodemap-type=sparsearray --storage=mmap --output=land.mbtiles
+          mkdir out && python3 scripts/offline/land.py land.mbtiles out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: land
+          path: out/*.ept
+          compression-level: 0
+          retention-days: 3
+
+  publish:
+    needs: [plan, terrain, land]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      V: ${{ needs.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: land
+          path: land
+      - run: pip install --quiet numpy pillow
+      - run: mkdir low && python3 scripts/offline/dem.py low low
+      - run: gh release upload "$V" land/*.ept low/*.ept --clobber -R "$GITHUB_REPOSITORY"
+      - name: The list of files with their fingerprints, then publish
+        run: |
+          gh release view "$V" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | select(.name | endswith(".ept")) | .name' | sort > names.txt
+          while read -r n; do
+            gh release download "$V" -R "$GITHUB_REPOSITORY" -p "$n" -O file.ept --clobber
+            echo "$(sha256sum file.ept | cut -d' ' -f1)  $n" >> sums.txt
+            echo "$(stat -c %s file.ept) $n" >> sizes.txt
+          done < names.txt
+          python3 scripts/offline/index.py "$V" sums.txt sizes.txt > index.json
+          jq -r '"\(.files | length) files, \([.files[].bytes] | add / 1e9) GB"' index.json
+          gh release upload "$V" index.json --clobber -R "$GITHUB_REPOSITORY"
+          gh release edit "$V" -R "$GITHUB_REPOSITORY" --draft=false --latest=false
