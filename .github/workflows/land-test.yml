@@ -27,7 +27,7 @@ jobs:
         run: |
           curl -sSfL --retry 5 -o us.osm.pbf https://download.geofabrik.de/north-america/us/delaware-latest.osm.pbf
           osmium tags-filter us.osm.pbf nwr/natural nwr/landuse nwr/leisure nwr/water nwr/waterway nwr/wetland nwr/landcover nwr/place \
-            r/network=US:I,US:I:*,US:US,US:US:* -o land.osm.pbf
+            r/network=US:I r/network=US:US -o land.osm.pbf
           rm us.osm.pbf && ls -lh land.osm.pbf
       - name: Tiles
         run: |
